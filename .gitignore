@@ -1,0 +1,10 @@
+# 含資料庫密碼，不能提交（範本請看 .env.example）
+.env
+
+# Python 虛擬環境，用 requirements.txt 重建
+.venv/
+__pycache__/
+*.pyc
+
+# SQLite 資料庫檔（DB_TYPE=sqlite 時產生）
+*.db

@@ -74,6 +74,22 @@ FIELD_ALIASES = {
 }
 TIME_KEYS = ("ts", "measured_at", "timestamp", "time")
 
+# 「每個欄位一個主題」的格式：<裝置主題>/<欄位名>，payload 是純數字。
+# 例：H707/device0003/Voltage → 367.53
+# 這裡是「主題最後一段（不分大小寫）→ measurements 欄位」；對應到 None 的欄位只存原始訊息。
+SUFFIX_FIELDS = {
+    "voltage": "voltage_v",
+    "current": "current_a",
+    "power": "power_w",
+    "energy": "energy_kwh",  # 必須是累積度數（kWh）
+    "frequency": "frequency_hz",
+    "powerfactor": "power_factor",
+    "carbonequa": None,  # 電表算好的碳排，API 會用 energy × 係數自己算，不寫入
+}
+# 同一台裝置的欄位訊息，超過這麼多秒沒有新訊息，就視為這一組到齊、寫入一筆量測值。
+# 電表約每 60 秒送一組，同一組內的訊息最多相差約 3 秒。
+FIELD_GROUP_QUIET_SECONDS = float(os.getenv("FIELD_GROUP_QUIET_SECONDS", "5"))
+
 
 def to_utc_naive(dt):
     """轉成不帶時區的 UTC 時間，精確到秒（measured_at 的格式）。"""
@@ -237,18 +253,55 @@ class Database:
             self.load_devices()
         return self.devices.get(topic)
 
+    def match_field_topic(self, topic):
+        """
+        判斷是不是「每個欄位一個主題」的訊息（<裝置主題>/<欄位名>）。
+        是的話回傳 (device_id, measurements 欄位名或 None)，否則回傳 None。
+        """
+        if self.devices is None or "/" not in topic:
+            return None
+        prefix, suffix = topic.rsplit("/", 1)
+        if suffix.lower() not in SUFFIX_FIELDS:
+            return None
+        device_id = self.find_device(prefix)
+        if device_id is None:
+            return None
+        return device_id, SUFFIX_FIELDS[suffix.lower()]
+
     def save(self, topic, payload, qos, retain, is_json, received_at, data, received_utc):
         """
         存一則訊息，回傳寫入 measurements 的結果：
-        None（不是量測資料）、"inserted"、"duplicate" 或 "unknown_topic"。
+        None（不是量測資料）、"inserted"、"duplicate"、"unknown_topic"，
+        或 ("field", device_id, 欄位名, message_id)：單一欄位的訊息，由 FieldGrouper 合併後再寫入。
         原始訊息和量測值在同一個交易內寫入。
         MySQL 連線中斷時會重連並重試一次，仍失敗就拋出例外。
         """
+        return self._with_retry(self._save, topic, payload, qos, retain, is_json,
+                                received_at, data, received_utc)
+
+    def save_measurement(self, device_id, measured_at, values, message_id):
+        """把合併好的一組欄位寫成一筆 measurements，回傳 "inserted" 或 "duplicate"。"""
+        return self._with_retry(self._save_measurement, device_id, measured_at, values, message_id)
+
+    def _save_measurement(self, device_id, measured_at, values, message_id):
+        cur = self.conn.cursor()
+        columns = ["device_id", "measured_at", "message_id", *values]
+        # 同一台裝置、同一秒已經有資料時略過
+        cur.execute(
+            f"INSERT IGNORE INTO measurements ({', '.join(columns)}) "
+            f"VALUES ({', '.join(['%s'] * len(columns))})",
+            (device_id, measured_at, message_id, *values.values()))
+        result = "inserted" if cur.rowcount == 1 else "duplicate"
+        self.conn.commit()
+        cur.close()
+        return result
+
+    def _with_retry(self, fn, *args):
+        """在鎖內執行 fn；MySQL 連線中斷時重連並重試一次，仍失敗就拋出例外。"""
         with self.lock:
             for attempt in range(2):
                 try:
-                    return self._save(topic, payload, qos, retain, is_json,
-                                      received_at, data, received_utc)
+                    return fn(*args)
                 except Exception as e:
                     try:
                         self.conn.rollback()
@@ -294,6 +347,15 @@ class Database:
                 if self.has_device_column:
                     cur.execute(f"UPDATE {DB_TABLE} SET device_id = %s WHERE id = %s",
                                 (device_id, message_id))
+        else:
+            # 不是 JSON 量測資料時，看看是不是「每個欄位一個主題」的格式
+            field = self.match_field_topic(topic)
+            if field is not None:
+                device_id, column = field
+                if self.has_device_column:
+                    cur.execute(f"UPDATE {DB_TABLE} SET device_id = %s WHERE id = %s",
+                                (device_id, message_id))
+                result = ("field", device_id, column, message_id)
         self.conn.commit()
         cur.close()
         return result
@@ -304,10 +366,135 @@ class Database:
             self.conn.close()
 
 
+# ---------- 合併「每個欄位一個主題」的訊息 ----------
+class FieldGrouper:
+    """
+    把同一台裝置分開送來的欄位訊息（Voltage、Current、Power…）合併成一筆量測值。
+
+    一組結束的時機（任一個成立）：
+    - 超過 FIELD_GROUP_QUIET_SECONDS 秒沒有這台裝置的新訊息
+    - 同一個欄位又來了一次（代表下一組已經開始）
+    measured_at 用這一組最後一則訊息收到的時間（UTC）。
+    """
+
+    def __init__(self, db):
+        self.db = db
+        self.lock = threading.Lock()
+        self.pending = {}  # device_id → {"values", "measured_at", "message_id", "timer"}
+
+    def add(self, device_id, column, value, received_utc, message_id):
+        with self.lock:
+            group = self.pending.get(device_id)
+            if group is not None and column in group["values"]:
+                self._flush_locked(device_id, group)
+                group = None
+            if group is None:
+                group = {"values": {}, "timer": None}
+                self.pending[device_id] = group
+            group["values"][column] = value
+            group["measured_at"] = received_utc
+            group["message_id"] = message_id
+            # 每收到一則就重新倒數；倒數結束代表這一組到齊了
+            if group["timer"] is not None:
+                group["timer"].cancel()
+            group["timer"] = threading.Timer(FIELD_GROUP_QUIET_SECONDS, self._on_timer,
+                                             args=(device_id, group))
+            group["timer"].daemon = True
+            group["timer"].start()
+
+    def _on_timer(self, device_id, group):
+        with self.lock:
+            # 只處理當初設定倒數的那一組（期間可能已經換成下一組）
+            if self.pending.get(device_id) is group:
+                self._flush_locked(device_id, group)
+
+    def flush_all(self):
+        """程式結束前把還沒寫入的組別全部寫入"""
+        with self.lock:
+            for device_id, group in list(self.pending.items()):
+                self._flush_locked(device_id, group)
+
+    def _flush_locked(self, device_id, group):
+        self.pending.pop(device_id, None)
+        if group["timer"] is not None:
+            group["timer"].cancel()
+        try:
+            result = self.db.save_measurement(device_id, group["measured_at"],
+                                              group["values"], group["message_id"])
+        except Exception as e:
+            log.error("寫入量測值失敗 [device %s]：%s", device_id, e)
+            return
+        if result == "inserted":
+            log.info("已存入量測值 [device %s] %s", device_id, group["values"])
+        else:
+            log.info("重複的量測值，已略過 [device %s] %s", device_id, group["measured_at"])
+
+
+def parse_number(payload):
+    """純數字的 payload → float；不是數字或不是有限值時回傳 None"""
+    try:
+        value = float(payload)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def backfill():
+    """
+    把 mqtt_messages 裡已經收到、但還沒寫進 measurements 的「每個欄位一個主題」訊息補寫進去。
+    分組規則和即時接收相同；已存在的（同裝置同一秒）會自動略過，可以重複執行。
+    執行：.venv/bin/python mqtt_to_db.py --backfill
+    """
+    db = Database()
+    if db.devices is None:
+        log.error("資料庫沒有 devices 表，無法補寫")
+        return
+    cur = db.conn.cursor()
+    cur.execute(f"SELECT id, topic, payload, received_at FROM {DB_TABLE} ORDER BY id")
+    rows = cur.fetchall()
+    cur.close()
+
+    inserted = duplicate = 0
+    group = None  # {"device_id", "values", "measured_at", "message_id", "last"}
+
+    def flush():
+        nonlocal inserted, duplicate
+        if group and group["values"]:
+            if db.save_measurement(group["device_id"], group["measured_at"],
+                                   group["values"], group["message_id"]) == "inserted":
+                inserted += 1
+            else:
+                duplicate += 1
+
+    for message_id, topic, payload, received_at in rows:
+        field = db.match_field_topic(topic)
+        if field is None:
+            continue
+        device_id, column = field
+        # received_at 存的是本機時間（台灣），轉成 UTC
+        received_utc = to_utc_naive(received_at.astimezone(timezone.utc))
+        if (group is None or group["device_id"] != device_id
+                or (received_utc - group["last"]).total_seconds() > FIELD_GROUP_QUIET_SECONDS
+                or (column is not None and column in group["values"])):
+            flush()
+            group = {"device_id": device_id, "values": {}}
+        group["last"] = received_utc
+        if column is None:
+            continue
+        value = parse_number(payload)
+        group["values"][column] = value
+        group["measured_at"] = received_utc
+        group["message_id"] = message_id
+    flush()
+    db.close()
+    log.info("補寫完成：新增 %d 筆，已存在略過 %d 筆", inserted, duplicate)
+
+
 # ---------- MQTT ----------
 def main():
     """連線資料庫和 MQTT broker，然後持續接收訊息，直到收到結束訊號。"""
     db = Database()
+    grouper = FieldGrouper(db)
     # 已提醒過「對不到裝置」的主題，避免同一個主題一直重複提醒
     warned_topics = set()
 
@@ -353,7 +540,12 @@ def main():
         except Exception as e:
             log.error("寫入資料庫失敗 [%s]：%s", msg.topic, e)
             return
-        if result == "inserted":
+        if isinstance(result, tuple):
+            # 「每個欄位一個主題」的訊息：交給 FieldGrouper 合併成一筆
+            _, device_id, column, message_id = result
+            if column is not None:
+                grouper.add(device_id, column, parse_number(payload), received_utc, message_id)
+        elif result == "inserted":
             log.info("已存入量測值 [%s] %s", msg.topic, payload[:200])
         elif result == "duplicate":
             log.info("重複的量測值，已略過 [%s] %s", msg.topic, payload[:200])
@@ -394,14 +586,18 @@ def main():
 
     # 持續接收訊息並觸發 callback，會停在這裡直到主動斷線
     client.loop_forever()
-    # 收到結束訊號後才會執行到這裡
+    # 收到結束訊號後才會執行到這裡；先把還沒寫入的欄位組別寫完
+    grouper.flush_all()
     db.close()
     log.info("已結束")
 
 
 if __name__ == "__main__":
     try:
-        main()
+        if "--backfill" in sys.argv:
+            backfill()
+        else:
+            main()
     except Exception as e:
         log.exception("程式錯誤：%s", e)
         sys.exit(1)
